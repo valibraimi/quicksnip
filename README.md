@@ -24,3 +24,7 @@ To remove it, run `scripts\uninstall.ps1` the same way.
 ## Limitation
 
 Windows hides keystrokes from Quicksnip while an administrator window has focus. The shortcuts open the regular Snipping Tool in that case.
+
+## License
+
+[MIT](LICENSE). Use it, change it and share it freely.

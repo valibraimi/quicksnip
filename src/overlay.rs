@@ -2,23 +2,26 @@ use std::cell::RefCell;
 use std::error::Error;
 use std::thread;
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED, DWMWINDOWATTRIBUTE, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, ExcludeClipRect, FrameRect, GetStockObject, HBRUSH, InvalidateRect,
-    PAINTSTRUCT, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow, WHITE_BRUSH,
+    MONITOR_DEFAULTTONEAREST, MonitorFromPoint, PAINTSTRUCT, RDW_INVALIDATE, RDW_UPDATENOW,
+    RedrawWindow, WHITE_BRUSH,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetSystemMetrics, HWND_TOPMOST,
-    IDC_CROSS, LoadCursorW, MA_NOACTIVATE, MSG, PostQuitMessage, RegisterClassW,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
+    HWND_TOPMOST, IDC_CROSS, LoadCursorW, MA_NOACTIVATE, MSG, PostQuitMessage, RegisterClassW,
     SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE,
-    SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos, ShowWindow, WM_CAPTURECHANGED, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_PAINT, WM_RBUTTONUP, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos, ShowWindow, USER_DEFAULT_SCREEN_DPI,
+    WM_CAPTURECHANGED, WM_DESTROY, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WNDCLASSW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{BOOL, Result, w};
 
@@ -195,11 +198,17 @@ fn close(window: HWND) {
 }
 
 fn finish(window: HWND, point: Point) {
+    let dpi = dpi_at_cursor();
     let image = with_session(|session| {
         track(session, window, point);
         let selection = session.selection().filter(|area| !area.is_click())?;
         let stride = session.screen.width() as usize;
-        Some(Image::cropped(session.screen.pixels(), stride, selection))
+        Some(Image::cropped(
+            session.screen.pixels(),
+            stride,
+            selection,
+            dpi,
+        ))
     });
     let Some(image) = image.flatten() else {
         let _ = unsafe { ReleaseCapture() };
@@ -259,6 +268,17 @@ fn cursor(lparam: LPARAM) -> Point {
         x: i32::from(lparam.0 as i16),
         y: i32::from((lparam.0 >> 16) as i16),
     }
+}
+
+fn dpi_at_cursor() -> u32 {
+    let mut position = POINT::default();
+    let (mut dpi, mut vertical) = (USER_DEFAULT_SCREEN_DPI, USER_DEFAULT_SCREEN_DPI);
+    unsafe {
+        let _ = GetCursorPos(&raw mut position);
+        let monitor = MonitorFromPoint(position, MONITOR_DEFAULTTONEAREST);
+        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &raw mut dpi, &raw mut vertical);
+    }
+    dpi
 }
 
 fn virtual_screen() -> Rect {

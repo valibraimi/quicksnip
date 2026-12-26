@@ -1,169 +1,149 @@
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::error::Error;
+use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Sender};
 use std::thread::{self, JoinHandle};
 
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CombineRgn, CreateRectRgn, CreateSolidBrush, DeleteObject, GetMonitorInfoW, HMONITOR,
-    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, RGN_DIFF, SetWindowRgn,
+    GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    MonitorFromRect,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, LWA_ALPHA, PostMessageW, RegisterClassW,
-    SW_SHOWNOACTIVATE, SetLayeredWindowAttributes, SetWindowDisplayAffinity, ShowWindowAsync,
-    WDA_EXCLUDEFROMCAPTURE, WM_APP, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    GetCursorPos, PostMessageW, USER_DEFAULT_SCREEN_DPI, WM_APP,
 };
-use windows::core::{Result, w};
+use windows::core::Result;
 
 use crate::geometry::Rect;
-use crate::{output, video};
+use crate::indicator::Indicator;
+use crate::output;
+use crate::video::Recorder;
 
 pub const WM_RECORDED: u32 = WM_APP + 3;
-pub const COLOR: COLORREF = COLORREF(0x003C_3CE6);
 
-const BORDER: i32 = 3;
-
-pub type Outcome = std::result::Result<PathBuf, Box<dyn Error + Send + Sync>>;
+pub type Outcome = std::result::Result<Option<PathBuf>, Box<dyn Error + Send + Sync>>;
 
 thread_local! {
+    static PREPARED: RefCell<Option<Worker>> = const { RefCell::new(None) };
     static ACTIVE: RefCell<Option<Recording>> = const { RefCell::new(None) };
-    static CLASS_REGISTERED: Cell<bool> = const { Cell::new(false) };
+}
+
+pub struct Worker {
+    jobs: Sender<Job>,
+    thread: JoinHandle<Outcome>,
+}
+
+struct Job {
+    owner: isize,
+    monitor: isize,
+    crop: Rect,
+    stop: Arc<AtomicBool>,
+    on_started: Box<dyn FnOnce() + Send>,
 }
 
 struct Recording {
     stop: Arc<AtomicBool>,
-    worker: JoinHandle<Outcome>,
-    border: HWND,
+    thread: JoinHandle<Outcome>,
+    indicator: Indicator,
 }
 
-pub fn start(owner: HWND, selection: Rect) -> Result<()> {
-    let (monitor, bounds) = monitor_of(selection)?;
-    let area = selection.fitted_for_video(bounds);
-    let border = create_border(area, bounds)?;
-    let stop = Arc::new(AtomicBool::new(false));
-    let (owner, monitor, border_id) = (owner.0 as isize, monitor.0 as isize, border.0 as isize);
-    let worker = thread::spawn({
-        let stop = Arc::clone(&stop);
-        move || {
-            let crop = area.moved(-bounds.left, -bounds.top);
-            let outcome = record(HMONITOR(monitor as *mut _), crop, &stop, || {
-                let border = HWND(border_id as *mut _);
-                let _ = unsafe { ShowWindowAsync(border, SW_SHOWNOACTIVATE) };
-            });
-            let owner = HWND(owner as *mut _);
-            let _ = unsafe { PostMessageW(Some(owner), WM_RECORDED, WPARAM(0), LPARAM(0)) };
-            outcome
-        }
+pub fn prepare() {
+    let mut position = POINT::default();
+    let monitor = unsafe {
+        let _ = GetCursorPos(&raw mut position);
+        MonitorFromPoint(position, MONITOR_DEFAULTTONEAREST).0 as isize
+    };
+    let (jobs, incoming) = mpsc::channel::<Job>();
+    let thread = thread::spawn(move || {
+        let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+        let recorder = Recorder::prepare(HMONITOR(monitor as *mut _));
+        let Ok(job) = incoming.recv() else {
+            return Ok(None);
+        };
+        let owner = HWND(job.owner as *mut _);
+        let outcome = record(recorder, job);
+        let _ = unsafe { PostMessageW(Some(owner), WM_RECORDED, WPARAM(0), LPARAM(0)) };
+        outcome
     });
+    PREPARED.set(Some(Worker { jobs, thread }));
+}
+
+pub fn take_preparation() -> Option<Worker> {
+    PREPARED.take()
+}
+
+pub fn start(owner: HWND, selection: Rect, worker: Worker) -> Result<()> {
+    let (monitor, info, dpi) = monitor_of(selection)?;
+    let bounds = Rect::from(info.rcMonitor);
+    let area = selection.fitted_for_video(bounds);
+    let indicator = Indicator::show(area, bounds, info.rcWork.into(), dpi)?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let job = Job {
+        owner: owner.0 as isize,
+        monitor: monitor.0 as isize,
+        crop: area.moved(-bounds.left, -bounds.top),
+        stop: Arc::clone(&stop),
+        on_started: Box::new(indicator.starter()),
+    };
+    let _ = worker.jobs.send(job);
     ACTIVE.set(Some(Recording {
         stop,
-        worker,
-        border,
+        thread: worker.thread,
+        indicator,
     }));
     Ok(())
 }
 
 pub fn stop() -> bool {
     ACTIVE.with_borrow(|active| {
-        active
-            .as_ref()
-            .inspect(|recording| recording.stop.store(true, Ordering::Relaxed))
-            .is_some()
+        let Some(recording) = active else {
+            return false;
+        };
+        recording.stop.store(true, Ordering::Relaxed);
+        recording.indicator.saving();
+        true
     })
 }
 
 pub fn take_result() -> Option<Outcome> {
     let recording = ACTIVE.take()?;
-    let _ = unsafe { DestroyWindow(recording.border) };
+    drop(recording.indicator);
     Some(
         recording
-            .worker
+            .thread
             .join()
             .unwrap_or_else(|_| Err("The recording stopped unexpectedly".into())),
     )
 }
 
-fn record(monitor: HMONITOR, crop: Rect, stop: &AtomicBool, on_started: impl FnOnce()) -> Outcome {
+fn record(recorder: Result<Recorder>, job: Job) -> Outcome {
+    let recorder = recorder?;
     let path = output::new_recording()?;
-    if let Err(error) = video::record(monitor, crop, &path, stop, on_started) {
-        let _ = std::fs::remove_file(&path);
-        return Err(error.into());
+    let monitor = HMONITOR(job.monitor as *mut _);
+    let finished = recorder.record(monitor, job.crop, &path, &job.stop, job.on_started);
+    if !matches!(finished, Ok(true)) {
+        let _ = fs::remove_file(&path);
     }
-    Ok(path)
+    Ok(finished?.then_some(path))
 }
 
-fn monitor_of(area: Rect) -> Result<(HMONITOR, Rect)> {
+fn monitor_of(area: Rect) -> Result<(HMONITOR, MONITORINFO, u32)> {
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
+    let (mut dpi, mut vertical) = (USER_DEFAULT_SCREEN_DPI, USER_DEFAULT_SCREEN_DPI);
     unsafe {
         let monitor = MonitorFromRect(&area.into(), MONITOR_DEFAULTTONEAREST);
         GetMonitorInfoW(monitor, &raw mut info).ok()?;
-        Ok((monitor, info.rcMonitor.into()))
+        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &raw mut dpi, &raw mut vertical);
+        Ok((monitor, info, dpi))
     }
-}
-
-fn create_border(area: Rect, bounds: Rect) -> Result<HWND> {
-    let outer = area.grown(BORDER);
-    let outer = Rect {
-        left: outer.left.max(bounds.left),
-        top: outer.top.max(bounds.top),
-        right: outer.right.min(bounds.right),
-        bottom: outer.bottom.min(bounds.bottom),
-    };
-    unsafe {
-        let module = GetModuleHandleW(None)?;
-        let class_name = w!("QuicksnipRecordingBorder");
-        if !CLASS_REGISTERED.replace(true) {
-            let class = WNDCLASSW {
-                lpfnWndProc: Some(on_message),
-                hInstance: module.into(),
-                hbrBackground: CreateSolidBrush(COLOR),
-                lpszClassName: class_name,
-                ..Default::default()
-            };
-            RegisterClassW(&raw const class);
-        }
-        let window = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-            class_name,
-            w!("Quicksnip recording"),
-            WS_POPUP,
-            outer.left,
-            outer.top,
-            outer.width(),
-            outer.height(),
-            None,
-            None,
-            Some(module.into()),
-            None,
-        )?;
-        let ring = CreateRectRgn(0, 0, outer.width(), outer.height());
-        let hole = CreateRectRgn(
-            BORDER,
-            BORDER,
-            outer.width() - BORDER,
-            outer.height() - BORDER,
-        );
-        CombineRgn(Some(ring), Some(ring), Some(hole), RGN_DIFF);
-        let _ = DeleteObject(hole.into());
-        SetWindowRgn(window, Some(ring), false);
-        let _ = SetLayeredWindowAttributes(window, COLORREF(0), u8::MAX, LWA_ALPHA);
-        let _ = SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE);
-        Ok(window)
-    }
-}
-
-unsafe extern "system" fn on_message(
-    window: HWND,
-    message: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    unsafe { DefWindowProcW(window, message, wparam, lparam) }
 }

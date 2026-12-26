@@ -3,6 +3,7 @@
 mod geometry;
 mod hotkey;
 mod image;
+mod indicator;
 mod output;
 mod overlay;
 mod recording;

@@ -4,7 +4,7 @@ A fast replacement for the Windows Snipping Tool. It stays in memory, so the sel
 
 - **Win+Shift+S** or **PrtSc** freezes the screen
 - Drag to select an area
-- **Win+Shift+R** records instead: drag to select an area, then press it again to stop
+- **Win+Shift+R** records instead: drag to select an area, then click **Stop** or press it again to finish
 - The snip goes to the clipboard and is saved as a PNG in your Screenshots folder
 - The recording goes to the clipboard and is saved as an MP4 in Videos\Screen Recordings, without sound
 - **Esc** or right-click cancels

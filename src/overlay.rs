@@ -2,26 +2,28 @@ use std::cell::RefCell;
 use std::error::Error;
 use std::thread;
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED, DWMWINDOWATTRIBUTE, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, DC_BRUSH, EndPaint, ExcludeClipRect, FrameRect, GetStockObject, HBRUSH,
-    InvalidateRect, MONITOR_DEFAULTTONEAREST, MonitorFromPoint, PAINTSTRUCT, RDW_INVALIDATE,
+    BeginPaint, DC_BRUSH, EndPaint, ExcludeClipRect, FillRect, FrameRect, GetStockObject, HBRUSH,
+    HDC, InvalidateRect, MONITOR_DEFAULTTONEAREST, MonitorFromPoint, PAINTSTRUCT, RDW_INVALIDATE,
     RDW_UPDATENOW, RedrawWindow, SetDCBrushColor, WHITE_BRUSH,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
-    HWND_TOPMOST, IDC_CROSS, LoadCursorW, MA_NOACTIVATE, MSG, PostQuitMessage, RegisterClassW,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE,
-    SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos, ShowWindow, USER_DEFAULT_SCREEN_DPI,
-    WM_CAPTURECHANGED, WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_ERASEBKGND, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WNDCLASSW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GWL_EXSTYLE, GetCursorPos, GetMessageW,
+    GetSystemMetrics, GetWindowLongPtrW, HWND_TOPMOST, IDC_CROSS, LWA_ALPHA, LWA_COLORKEY,
+    LoadCursorW, MA_NOACTIVATE, MSG, PostQuitMessage, RegisterClassW, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SWP_NOACTIVATE,
+    SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    USER_DEFAULT_SCREEN_DPI, WM_CAPTURECHANGED, WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION,
+    WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT,
+    WM_RBUTTONUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 use windows::core::{BOOL, Result, w};
 
@@ -32,7 +34,11 @@ use crate::recording::{self, WM_RECORDED};
 use crate::surface::Surface;
 use crate::{output, report, trace};
 
-const BORDER: i32 = 1;
+const SNIP_BORDER: i32 = 1;
+const RECORD_BORDER: i32 = 3;
+const SEE_THROUGH: COLORREF = COLORREF(0x0000_FF00);
+const SELECTION_COLOR: COLORREF = COLORREF(0x0000_00FF);
+const VEIL_OPACITY: u8 = 150;
 
 thread_local! {
     static SESSION: RefCell<Option<Session>> = const { RefCell::new(None) };
@@ -44,11 +50,14 @@ enum Purpose {
     Record,
 }
 
-struct Session {
-    purpose: Purpose,
-    origin: Point,
+struct Snapshot {
     screen: Surface,
     dimmed: Surface,
+}
+
+struct Session {
+    area: Rect,
+    snapshot: Option<Snapshot>,
     drag: Option<Drag>,
 }
 
@@ -59,9 +68,17 @@ struct Drag {
 }
 
 impl Session {
+    fn border(&self) -> i32 {
+        if self.snapshot.is_some() {
+            SNIP_BORDER
+        } else {
+            RECORD_BORDER
+        }
+    }
+
     fn selection(&self) -> Option<Rect> {
         self.drag.map(|drag| {
-            Rect::covering(drag.from, drag.to).clamped(self.screen.width(), self.screen.height())
+            Rect::covering(drag.from, drag.to).clamped(self.area.width(), self.area.height())
         })
     }
 
@@ -74,7 +91,7 @@ impl Session {
             (before, after) => before.or(after),
         };
         if let Some(changed) = changed {
-            let area = changed.grown(BORDER).into();
+            let area = changed.grown(self.border()).into();
             let _ = unsafe { InvalidateRect(Some(window), Some(&raw const area), false) };
         }
     }
@@ -184,16 +201,20 @@ fn request(window: HWND, purpose: Purpose, lparam: LPARAM) {
 
 fn open(window: HWND, purpose: Purpose, requested_at: i64) -> Result<()> {
     let area = virtual_screen();
-    let screen = Surface::of_screen(area)?;
-    let dimmed = screen.dimmed()?;
+    let snapshot = match purpose {
+        Purpose::Snip => {
+            let screen = Surface::of_screen(area)?;
+            let dimmed = screen.dimmed()?;
+            Some(Snapshot { screen, dimmed })
+        }
+        Purpose::Record => {
+            set_veil(window, true)?;
+            None
+        }
+    };
     SESSION.set(Some(Session {
-        purpose,
-        origin: Point {
-            x: area.left,
-            y: area.top,
-        },
-        screen,
-        dimmed,
+        area,
+        snapshot,
         drag: None,
     }));
     unsafe {
@@ -211,23 +232,43 @@ fn open(window: HWND, purpose: Purpose, requested_at: i64) -> Result<()> {
     set_attribute(window, DWMWA_CLOAK, false)?;
     hotkey::set_overlay_open(true);
     trace::overlay_visible(requested_at);
+    if purpose == Purpose::Record {
+        recording::prepare();
+    }
     Ok(())
+}
+
+fn set_veil(window: HWND, enabled: bool) -> Result<()> {
+    let layered = WS_EX_LAYERED.0 as isize;
+    unsafe {
+        let style = GetWindowLongPtrW(window, GWL_EXSTYLE);
+        if !enabled {
+            SetWindowLongPtrW(window, GWL_EXSTYLE, style & !layered);
+            return Ok(());
+        }
+        SetWindowLongPtrW(window, GWL_EXSTYLE, style | layered);
+        SetLayeredWindowAttributes(window, SEE_THROUGH, VEIL_OPACITY, LWA_COLORKEY | LWA_ALPHA)
+    }
 }
 
 fn close(window: HWND) {
     hotkey::set_overlay_open(false);
-    SESSION.set(None);
+    let session = SESSION.take();
     let _ = set_attribute(window, DWMWA_CLOAK, true);
     unsafe {
         let _ = ReleaseCapture();
         let _ = ShowWindow(window, SW_HIDE);
     }
+    if session.is_none_or(|session| session.snapshot.is_none()) {
+        let _ = set_veil(window, false);
+        drop(recording::take_preparation());
+    }
 }
 
 fn finish(window: HWND, point: Point) {
-    match with_session(|session| session.purpose) {
-        Some(Purpose::Snip) => finish_snip(window, point),
-        Some(Purpose::Record) => start_recording(window, point),
+    match with_session(|session| session.snapshot.is_some()) {
+        Some(true) => finish_snip(window, point),
+        Some(false) => start_recording(window, point),
         None => {}
     }
 }
@@ -236,27 +277,30 @@ fn start_recording(window: HWND, point: Point) {
     let area = with_session(|session| {
         track(session, window, point);
         let selection = session.selection().filter(|area| !area.is_click())?;
-        Some(selection.moved(session.origin.x, session.origin.y))
+        Some(selection.moved(session.area.left, session.area.top))
     });
     let Some(area) = area.flatten() else {
         let _ = unsafe { ReleaseCapture() };
         return;
     };
+    let preparation = recording::take_preparation();
     close(window);
-    if let Err(error) = recording::start(window, area) {
+    if let Some(preparation) = preparation
+        && let Err(error) = recording::start(window, area, preparation)
+    {
         report(&error);
     }
 }
 
 fn deliver_recording(window: HWND) {
     match recording::take_result() {
-        Some(Ok(path)) => {
+        Some(Ok(Some(path))) => {
             if let Err(error) = output::copy_file_to_clipboard(window, &path) {
                 report(&error);
             }
         }
         Some(Err(error)) => report(error.as_ref()),
-        None => {}
+        Some(Ok(None)) | None => {}
     }
 }
 
@@ -265,13 +309,9 @@ fn finish_snip(window: HWND, point: Point) {
     let image = with_session(|session| {
         track(session, window, point);
         let selection = session.selection().filter(|area| !area.is_click())?;
-        let stride = session.screen.width() as usize;
-        Some(Image::cropped(
-            session.screen.pixels(),
-            stride,
-            selection,
-            dpi,
-        ))
+        let screen = &session.snapshot.as_ref()?.screen;
+        let stride = screen.width() as usize;
+        Some(Image::cropped(screen.pixels(), stride, selection, dpi))
     });
     let Some(image) = image.flatten() else {
         let _ = unsafe { ReleaseCapture() };
@@ -298,31 +338,40 @@ fn paint(window: HWND) {
     let mut paint = PAINTSTRUCT::default();
     let target = unsafe { BeginPaint(window, &raw mut paint) };
     with_session(|session| {
+        let snapshot = session.snapshot.as_ref();
         if let Some(selection) = session.selection() {
-            session.screen.draw(target, selection);
-            let frame = selection.grown(BORDER);
+            let border = if let Some(snapshot) = snapshot {
+                snapshot.screen.draw(target, selection);
+                unsafe { HBRUSH(GetStockObject(WHITE_BRUSH).0) }
+            } else {
+                fill(target, selection, SEE_THROUGH);
+                colored_brush(target, SELECTION_COLOR)
+            };
+            let frame = selection.grown(session.border());
             unsafe {
-                let brush = match session.purpose {
-                    Purpose::Snip => GetStockObject(WHITE_BRUSH),
-                    Purpose::Record => {
-                        SetDCBrushColor(target, recording::COLOR);
-                        GetStockObject(DC_BRUSH)
-                    }
-                };
-                let brush = HBRUSH(brush.0);
-                FrameRect(target, &frame.into(), brush);
+                for inset in 0..session.border() {
+                    FrameRect(target, &frame.grown(-inset).into(), border);
+                }
                 ExcludeClipRect(target, frame.left, frame.top, frame.right, frame.bottom);
             }
         }
-        let dirty = Rect {
-            left: paint.rcPaint.left,
-            top: paint.rcPaint.top,
-            right: paint.rcPaint.right,
-            bottom: paint.rcPaint.bottom,
-        };
-        session.dimmed.draw(target, dirty);
+        match snapshot {
+            Some(snapshot) => snapshot.dimmed.draw(target, paint.rcPaint.into()),
+            None => fill(target, paint.rcPaint.into(), COLORREF(0)),
+        }
     });
     let _ = unsafe { EndPaint(window, &raw const paint) };
+}
+
+fn fill(target: HDC, area: Rect, color: COLORREF) {
+    unsafe { FillRect(target, &area.into(), colored_brush(target, color)) };
+}
+
+fn colored_brush(target: HDC, color: COLORREF) -> HBRUSH {
+    unsafe {
+        SetDCBrushColor(target, color);
+        HBRUSH(GetStockObject(DC_BRUSH).0)
+    }
 }
 
 fn is_open() -> bool {

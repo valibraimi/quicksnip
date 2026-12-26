@@ -107,10 +107,6 @@ impl Surface {
         self.width
     }
 
-    pub fn height(&self) -> i32 {
-        self.height
-    }
-
     pub fn pixels(&self) -> &[u32] {
         unsafe { slice::from_raw_parts(self.bits, self.len()) }
     }

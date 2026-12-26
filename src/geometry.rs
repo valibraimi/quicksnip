@@ -77,6 +77,26 @@ impl Rect {
         }
     }
 
+    pub fn label_corner(self, size: (i32, i32), gap: i32, bounds: Self) -> Self {
+        let (width, height) = size;
+        let below = self.bottom + gap;
+        let above = self.top - gap - height;
+        let top = if below + height <= bounds.bottom {
+            below
+        } else if above >= bounds.top {
+            above
+        } else {
+            self.bottom.min(bounds.bottom) - gap - height
+        };
+        let left = (self.right.min(bounds.right) - width).max(bounds.left);
+        Self {
+            left,
+            top,
+            right: left + width,
+            bottom: top + height,
+        }
+    }
+
     pub fn union(self, other: Self) -> Self {
         Self {
             left: self.left.min(other.left),
@@ -199,6 +219,16 @@ mod tests {
             rect(1900, 1070, 1920, 1080).fitted_for_video(monitor),
             rect(1760, 1016, 1920, 1080)
         );
+    }
+
+    #[test]
+    fn labels_go_below_then_above_then_inside() {
+        let monitor = rect(0, 0, 1000, 800);
+        let place = |area: Rect| area.label_corner((100, 30), 10, monitor);
+        assert_eq!(place(rect(200, 200, 600, 500)), rect(500, 510, 600, 540));
+        assert_eq!(place(rect(200, 200, 600, 790)), rect(500, 160, 600, 190));
+        assert_eq!(place(monitor), rect(900, 760, 1000, 790));
+        assert_eq!(place(rect(0, 200, 50, 300)), rect(0, 310, 100, 340));
     }
 
     #[test]

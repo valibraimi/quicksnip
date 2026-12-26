@@ -48,42 +48,75 @@ const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
 const CAPTURE_BUFFERS: i32 = 3;
 const MAX_QUEUED_FRAMES: u32 = 8;
 const H264_MAX_SIDE: i32 = 4096;
+const MAX_CPU_ENCODED_PIXELS: i32 = 2560 * 1440;
 const MIN_BITRATE: u64 = 4_000_000;
 const MAX_BITRATE: u64 = 80_000_000;
 
-pub fn record(
+pub struct Recorder {
     monitor: HMONITOR,
-    crop: Rect,
-    path: &Path,
-    stop: &AtomicBool,
-    on_started: impl FnOnce(),
-) -> Result<()> {
-    let _runtime = Runtime::start()?;
-    let (device, context) = create_device(monitor)?;
-    let encoder = Encoder::new(&device, crop, path)?;
-    let _ = unsafe { DwmFlush() };
-    let capture = Capture::start(&device, monitor)?;
-    let mut frame = capture.first_frame()?;
-    on_started();
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    runtime: Runtime,
+}
 
-    let started = Instant::now();
-    let mut index = 0;
-    loop {
-        let stopping = stop.load(Ordering::Relaxed);
-        while let Ok(newer) = capture.frames.TryGetNextFrame() {
-            let _ = frame.Close();
-            frame = newer;
-        }
-        encoder.write(&context, &frame, index)?;
-        if stopping {
-            break;
-        }
-        let elapsed = started.elapsed();
-        index = (index + 1).max(elapsed.as_micros() as i64 * 10 / FRAME_TICKS);
-        let due = Duration::from_micros((index * FRAME_TICKS / 10) as u64);
-        thread::sleep(due.saturating_sub(elapsed));
+impl Recorder {
+    pub fn prepare(monitor: HMONITOR) -> Result<Self> {
+        let runtime = Runtime::start()?;
+        let (device, context) = create_device(monitor)?;
+        Ok(Self {
+            monitor,
+            device,
+            context,
+            runtime,
+        })
     }
-    unsafe { encoder.writer.Finalize() }
+
+    pub fn record(
+        self,
+        monitor: HMONITOR,
+        crop: Rect,
+        path: &Path,
+        stop: &AtomicBool,
+        on_started: impl FnOnce(),
+    ) -> Result<bool> {
+        let Self {
+            monitor: prepared_for,
+            mut device,
+            mut context,
+            runtime: _runtime,
+        } = self;
+        if monitor != prepared_for {
+            (device, context) = create_device(monitor)?;
+        }
+        let encoder = Encoder::new(&device, crop, path)?;
+        let _ = unsafe { DwmFlush() };
+        let capture = Capture::start(&device, monitor)?;
+        let mut frame = capture.first_frame()?;
+        if stop.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        on_started();
+
+        let started = Instant::now();
+        let mut index = 0;
+        loop {
+            let stopping = stop.load(Ordering::Relaxed);
+            while let Ok(newer) = capture.frames.TryGetNextFrame() {
+                let _ = frame.Close();
+                frame = newer;
+            }
+            encoder.write(&context, &frame, index)?;
+            if stopping {
+                break;
+            }
+            let elapsed = started.elapsed();
+            index = (index + 1).max(elapsed.as_micros() as i64 * 10 / FRAME_TICKS);
+            let due = Duration::from_micros((index * FRAME_TICKS / 10) as u64);
+            thread::sleep(due.saturating_sub(elapsed));
+        }
+        unsafe { encoder.writer.Finalize()? };
+        Ok(true)
+    }
 }
 
 struct Runtime;
@@ -92,6 +125,9 @@ impl Runtime {
     fn start() -> Result<Self> {
         unsafe {
             LoadLibraryW(w!("mfreadwrite.dll"))?;
+            for encoder_part in [w!("mfh264enc.dll"), w!("msvproc.dll")] {
+                let _ = LoadLibraryW(encoder_part);
+            }
             CoIncrementMTAUsage()?;
             MFStartup(MF_VERSION, MFSTARTUP_LITE)?;
         }
@@ -164,7 +200,8 @@ impl Encoder {
         unsafe {
             let manager = device_manager(device)?;
             let options = attributes()?;
-            options.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
+            let on_gpu = needs_gpu_encoder(width, height);
+            options.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, on_gpu.into())?;
             options.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, &manager)?;
             let writer = MFCreateSinkWriterFromURL(&HSTRING::from(path), None, &options)?;
 
@@ -338,6 +375,10 @@ fn video_type(width: i32, height: i32) -> Result<IMFMediaType> {
     }
 }
 
+fn needs_gpu_encoder(width: i32, height: i32) -> bool {
+    width.max(height) > H264_MAX_SIDE || width * height > MAX_CPU_ENCODED_PIXELS
+}
+
 fn packed(high: u32, low: u32) -> u64 {
     u64::from(high) << 32 | u64::from(low)
 }
@@ -350,6 +391,13 @@ fn bitrate(width: i32, height: i32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_large_areas_wait_for_the_gpu_encoder() {
+        assert!(!needs_gpu_encoder(2560, 1440));
+        assert!(needs_gpu_encoder(3840, 2160));
+        assert!(needs_gpu_encoder(5000, 200));
+    }
 
     #[test]
     fn bitrate_follows_the_area_within_limits() {

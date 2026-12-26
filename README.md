@@ -4,7 +4,9 @@ A fast replacement for the Windows Snipping Tool. It stays in memory, so the sel
 
 - **Win+Shift+S** or **PrtSc** freezes the screen
 - Drag to select an area
+- **Win+Shift+R** records instead: drag to select an area, then press it again to stop
 - The snip goes to the clipboard and is saved as a PNG in your Screenshots folder
+- The recording goes to the clipboard and is saved as an MP4 in Videos\Screen Recordings, without sound
 - **Esc** or right-click cancels
 
 ## Install
@@ -21,9 +23,11 @@ This builds Quicksnip, copies it to `%LOCALAPPDATA%\Programs\Quicksnip`, and sta
 
 To remove it, run `scripts\uninstall.ps1` the same way.
 
-## Limitation
+## Limitations
 
 Windows hides keystrokes from Quicksnip while an administrator window has focus. The shortcuts open the regular Snipping Tool in that case.
+
+A recording covers one monitor. Areas wider or taller than 4096 pixels are saved as HEVC, which some players and browsers cannot open.
 
 ## License
 

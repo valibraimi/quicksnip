@@ -7,9 +7,9 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED, DWMWINDOWATTRIBUTE, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, ExcludeClipRect, FrameRect, GetStockObject, HBRUSH, InvalidateRect,
-    MONITOR_DEFAULTTONEAREST, MonitorFromPoint, PAINTSTRUCT, RDW_INVALIDATE, RDW_UPDATENOW,
-    RedrawWindow, WHITE_BRUSH,
+    BeginPaint, DC_BRUSH, EndPaint, ExcludeClipRect, FrameRect, GetStockObject, HBRUSH,
+    InvalidateRect, MONITOR_DEFAULTTONEAREST, MonitorFromPoint, PAINTSTRUCT, RDW_INVALIDATE,
+    RDW_UPDATENOW, RedrawWindow, SetDCBrushColor, WHITE_BRUSH,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
@@ -19,15 +19,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HWND_TOPMOST, IDC_CROSS, LoadCursorW, MA_NOACTIVATE, MSG, PostQuitMessage, RegisterClassW,
     SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE,
     SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos, ShowWindow, USER_DEFAULT_SCREEN_DPI,
-    WM_CAPTURECHANGED, WM_DESTROY, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WNDCLASSW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_CAPTURECHANGED, WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_ERASEBKGND, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WNDCLASSW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{BOOL, Result, w};
 
 use crate::geometry::{Point, Rect};
-use crate::hotkey::{self, WM_CANCEL, WM_SNIP};
+use crate::hotkey::{self, WM_CANCEL, WM_RECORD, WM_SNIP};
 use crate::image::Image;
+use crate::recording::{self, WM_RECORDED};
 use crate::surface::Surface;
 use crate::{output, report, trace};
 
@@ -37,7 +38,15 @@ thread_local! {
     static SESSION: RefCell<Option<Session>> = const { RefCell::new(None) };
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    Snip,
+    Record,
+}
+
 struct Session {
+    purpose: Purpose,
+    origin: Point,
     screen: Surface,
     dimmed: Surface,
     drag: Option<Drag>,
@@ -118,12 +127,16 @@ unsafe extern "system" fn on_message(
     lparam: LPARAM,
 ) -> LRESULT {
     match message {
-        WM_SNIP => {
-            if !is_open()
-                && let Err(error) = open(window, lparam.0 as i64)
-            {
-                close(window);
-                report(&error);
+        WM_SNIP => request(window, Purpose::Snip, lparam),
+        WM_RECORD => {
+            if !recording::stop() {
+                request(window, Purpose::Record, lparam);
+            }
+        }
+        WM_RECORDED => deliver_recording(window),
+        WM_ENDSESSION => {
+            if wparam.0 != 0 && recording::stop() {
+                deliver_recording(window);
             }
         }
         WM_CANCEL | WM_RBUTTONUP | WM_DISPLAYCHANGE => {
@@ -160,11 +173,25 @@ unsafe extern "system" fn on_message(
     LRESULT(0)
 }
 
-fn open(window: HWND, requested_at: i64) -> Result<()> {
+fn request(window: HWND, purpose: Purpose, lparam: LPARAM) {
+    if !is_open()
+        && let Err(error) = open(window, purpose, lparam.0 as i64)
+    {
+        close(window);
+        report(&error);
+    }
+}
+
+fn open(window: HWND, purpose: Purpose, requested_at: i64) -> Result<()> {
     let area = virtual_screen();
     let screen = Surface::of_screen(area)?;
     let dimmed = screen.dimmed()?;
     SESSION.set(Some(Session {
+        purpose,
+        origin: Point {
+            x: area.left,
+            y: area.top,
+        },
         screen,
         dimmed,
         drag: None,
@@ -198,6 +225,42 @@ fn close(window: HWND) {
 }
 
 fn finish(window: HWND, point: Point) {
+    match with_session(|session| session.purpose) {
+        Some(Purpose::Snip) => finish_snip(window, point),
+        Some(Purpose::Record) => start_recording(window, point),
+        None => {}
+    }
+}
+
+fn start_recording(window: HWND, point: Point) {
+    let area = with_session(|session| {
+        track(session, window, point);
+        let selection = session.selection().filter(|area| !area.is_click())?;
+        Some(selection.moved(session.origin.x, session.origin.y))
+    });
+    let Some(area) = area.flatten() else {
+        let _ = unsafe { ReleaseCapture() };
+        return;
+    };
+    close(window);
+    if let Err(error) = recording::start(window, area) {
+        report(&error);
+    }
+}
+
+fn deliver_recording(window: HWND) {
+    match recording::take_result() {
+        Some(Ok(path)) => {
+            if let Err(error) = output::copy_file_to_clipboard(window, &path) {
+                report(&error);
+            }
+        }
+        Some(Err(error)) => report(error.as_ref()),
+        None => {}
+    }
+}
+
+fn finish_snip(window: HWND, point: Point) {
     let dpi = dpi_at_cursor();
     let image = with_session(|session| {
         track(session, window, point);
@@ -239,7 +302,14 @@ fn paint(window: HWND) {
             session.screen.draw(target, selection);
             let frame = selection.grown(BORDER);
             unsafe {
-                let brush = HBRUSH(GetStockObject(WHITE_BRUSH).0);
+                let brush = match session.purpose {
+                    Purpose::Snip => GetStockObject(WHITE_BRUSH),
+                    Purpose::Record => {
+                        SetDCBrushColor(target, recording::COLOR);
+                        GetStockObject(DC_BRUSH)
+                    }
+                };
+                let brush = HBRUSH(brush.0);
                 FrameRect(target, &frame.into(), brush);
                 ExcludeClipRect(target, frame.left, frame.top, frame.right, frame.bottom);
             }

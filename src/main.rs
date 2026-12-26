@@ -5,8 +5,10 @@ mod hotkey;
 mod image;
 mod output;
 mod overlay;
+mod recording;
 mod surface;
 mod trace;
+mod video;
 
 use std::error::Error;
 

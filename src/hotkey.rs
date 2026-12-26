@@ -10,11 +10,12 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
-    VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN, VK_S, VK_SHIFT, VK_SNAPSHOT,
+    VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_R, VK_RWIN, VK_S, VK_SHIFT,
+    VK_SNAPSHOT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, MSG, PostMessageW, SetWindowsHookExW,
-    WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_SYSKEYDOWN,
+    WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 use windows::core::Result;
 
@@ -22,11 +23,13 @@ use crate::trace;
 
 pub const WM_SNIP: u32 = WM_APP;
 pub const WM_CANCEL: u32 = WM_APP + 1;
+pub const WM_RECORD: u32 = WM_APP + 2;
 
 const UNASSIGNED_KEY: VIRTUAL_KEY = VIRTUAL_KEY(0xFF);
 
 static TARGET: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static OVERLAY_OPEN: AtomicBool = AtomicBool::new(false);
+static RECORD_KEY_HELD: AtomicBool = AtomicBool::new(false);
 
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Copy)]
@@ -40,6 +43,7 @@ struct Modifiers {
 #[derive(Debug, PartialEq, Eq)]
 enum Action {
     Snip,
+    Record,
     Cancel,
 }
 
@@ -63,18 +67,26 @@ pub fn listen(target: HWND) -> Result<()> {
 }
 
 unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    let is_press = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-    if code == HC_ACTION as i32 && is_press {
+    if code == HC_ACTION as i32 {
         let event = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
         let key = VIRTUAL_KEY(event.vkCode as u16);
-        if matches!(key, VK_S | VK_SNAPSHOT | VK_ESCAPE) {
+        let is_press = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+        let is_release = matches!(wparam.0 as u32, WM_KEYUP | WM_SYSKEYUP);
+        if is_release && key == VK_R {
+            RECORD_KEY_HELD.store(false, Ordering::Relaxed);
+        }
+        if is_press && matches!(key, VK_S | VK_R | VK_SNAPSHOT | VK_ESCAPE) {
             let modifiers = held_modifiers();
             let open = OVERLAY_OPEN.load(Ordering::Relaxed);
             if let Some(action) = action_for(key, modifiers, open) {
                 if modifiers.win {
                     keep_start_menu_closed();
                 }
-                post(&action);
+                let is_repeat =
+                    action == Action::Record && RECORD_KEY_HELD.swap(true, Ordering::Relaxed);
+                if !is_repeat {
+                    post(&action);
+                }
                 return LRESULT(1);
             }
         }
@@ -92,6 +104,7 @@ fn action_for(key: VIRTUAL_KEY, held: Modifiers, overlay_open: bool) -> Option<A
     match key {
         VK_ESCAPE if overlay_open => Some(Action::Cancel),
         VK_S if win && shift && !ctrl && !alt => Some(Action::Snip),
+        VK_R if win && shift && !ctrl && !alt => Some(Action::Record),
         VK_SNAPSHOT if !win && !shift && !ctrl && !alt => Some(Action::Snip),
         _ => None,
     }
@@ -124,6 +137,7 @@ fn keep_start_menu_closed() {
 fn post(action: &Action) {
     let message = match action {
         Action::Snip => WM_SNIP,
+        Action::Record => WM_RECORD,
         Action::Cancel => WM_CANCEL,
     };
     let target = HWND(TARGET.load(Ordering::Relaxed));
@@ -157,6 +171,14 @@ mod tests {
     fn both_shortcuts_start_a_snip() {
         assert_eq!(action_for(VK_S, WIN_SHIFT, false), Some(Action::Snip));
         assert_eq!(action_for(VK_SNAPSHOT, NONE, false), Some(Action::Snip));
+    }
+
+    #[test]
+    fn only_win_shift_r_records() {
+        let win = Modifiers { win: true, ..NONE };
+        assert_eq!(action_for(VK_R, WIN_SHIFT, false), Some(Action::Record));
+        assert_eq!(action_for(VK_R, win, false), None);
+        assert_eq!(action_for(VK_R, NONE, false), None);
     }
 
     #[test]

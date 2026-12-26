@@ -1,6 +1,8 @@
 use windows::Win32::Foundation::RECT;
 
 const MIN_SELECTION: i32 = 4;
+const MIN_VIDEO_WIDTH: i32 = 160;
+const MIN_VIDEO_HEIGHT: i32 = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Point {
@@ -47,6 +49,34 @@ impl Rect {
         }
     }
 
+    pub fn moved(self, x: i32, y: i32) -> Self {
+        Self {
+            left: self.left + x,
+            top: self.top + y,
+            right: self.right + x,
+            bottom: self.bottom + y,
+        }
+    }
+
+    pub fn fitted_for_video(self, bounds: Self) -> Self {
+        let (left, right) = video_span(
+            (self.left, self.right),
+            (bounds.left, bounds.right),
+            MIN_VIDEO_WIDTH,
+        );
+        let (top, bottom) = video_span(
+            (self.top, self.bottom),
+            (bounds.top, bounds.bottom),
+            MIN_VIDEO_HEIGHT,
+        );
+        Self {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
     pub fn union(self, other: Self) -> Self {
         Self {
             left: self.left.min(other.left),
@@ -62,6 +92,28 @@ impl Rect {
             top: self.top.clamp(0, height),
             right: self.right.clamp(0, width),
             bottom: self.bottom.clamp(0, height),
+        }
+    }
+}
+
+fn video_span(span: (i32, i32), bounds: (i32, i32), shortest: i32) -> (i32, i32) {
+    let (low, high) = bounds;
+    let start = span.0.clamp(low, high);
+    let end = span.1.clamp(low, high);
+    let length = (end - start).max(shortest).min(high - low);
+    let even = (length + 1) & !1;
+    let length = if even > high - low { even - 2 } else { even };
+    let start = start.min(high - length);
+    (start, start + length)
+}
+
+impl From<RECT> for Rect {
+    fn from(rect: RECT) -> Self {
+        Self {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
         }
     }
 }
@@ -120,6 +172,33 @@ mod tests {
     #[test]
     fn clamping_keeps_the_selection_on_screen() {
         assert_eq!(rect(-5, -5, 200, 50).clamped(100, 100), rect(0, 0, 100, 50));
+    }
+
+    #[test]
+    fn video_areas_are_even_and_stay_on_the_monitor() {
+        let monitor = rect(-1920, 0, 0, 1080);
+        assert_eq!(
+            rect(-501, 10, -100, 211).fitted_for_video(monitor),
+            rect(-501, 10, -99, 212)
+        );
+        assert_eq!(
+            rect(-401, 879, 300, 1080).fitted_for_video(monitor),
+            rect(-402, 878, 0, 1080)
+        );
+        assert_eq!(monitor.fitted_for_video(monitor), monitor);
+        assert_eq!(
+            rect(0, 0, 1366, 767).fitted_for_video(rect(0, 0, 1366, 767)),
+            rect(0, 0, 1366, 766)
+        );
+    }
+
+    #[test]
+    fn tiny_video_areas_grow_to_an_encodable_size() {
+        let monitor = rect(0, 0, 1920, 1080);
+        assert_eq!(
+            rect(1900, 1070, 1920, 1080).fitted_for_video(monitor),
+            rect(1760, 1016, 1920, 1080)
+        );
     }
 
     #[test]
